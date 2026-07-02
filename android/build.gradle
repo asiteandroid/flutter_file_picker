@@ -60,9 +60,7 @@ android {
         implementation "org.apache.tika:tika-core:3.2.3"
     }
 
-    if (project.android.hasProperty("namespace")) {
-        namespace 'com.mr.flutter.plugin.filepicker' 
-    }
+    namespace 'com.mr.flutter.plugin.filepicker'
 }
 dependencies {
     implementation 'androidx.core:core-ktx:1.15.0'
