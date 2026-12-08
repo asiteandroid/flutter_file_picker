@@ -1,3 +1,6 @@
+/// @docImport 'dart:ui';
+library;
+
 import 'dart:async';
 import 'dart:io';
 
@@ -14,7 +17,26 @@ class FilePickerDarwin extends FilePickerPlatform {
     FilePickerPlatform.instance = FilePickerDarwin();
   }
 
+  /// Creates a picker whose macOS panels attach to the window of the
+  /// [FlutterView] with the given [viewId].
+  ///
+  /// Without a [viewId], panels attach to the key window, or open as a
+  /// standalone modal window when no Flutter window is visible. With one, a
+  /// picker whose window is closed or hidden throws a [PlatformException] with
+  /// the code `window_not_found`. Ignored on iOS.
+  ///
+  /// ```dart
+  /// final picker = FilePickerDarwin(viewId: View.of(context).viewId);
+  /// final path = await picker.getDirectoryPath();
+  /// ```
+  FilePickerDarwin({this.viewId});
+
+  /// The [FlutterView.viewId] of the view whose window owns this picker's
+  /// panels on macOS.
+  final int? viewId;
+
   static const String _tag = 'FilePickerDarwin';
+  static const String _windowNotFound = 'window_not_found';
 
   /// The method channel used to interact with the native platform.
   @visibleForTesting
@@ -24,12 +46,17 @@ class FilePickerDarwin extends FilePickerPlatform {
   );
 
   /// The event channel used to receive real-time updates from the native platform.
-  @visibleForTesting
-  final eventChannel = const EventChannel(
+  static const EventChannel _sharedEventChannel = EventChannel(
     'miguelruivo.flutter.plugins.filepickerevent',
   );
 
-  static StreamSubscription? _eventSubscription;
+  // A shared stream keeps overlapping requests from replacing or removing
+  // the messenger-level event handler.
+  static final Stream<dynamic> _statusEvents = _sharedEventChannel
+      .receiveBroadcastStream();
+
+  @visibleForTesting
+  final eventChannel = _sharedEventChannel;
 
   @override
   Future<PlatformFile?> pickFile({
@@ -40,6 +67,7 @@ class FilePickerDarwin extends FilePickerPlatform {
     Function(FilePickerStatus)? onFileLoading,
     int compressionQuality = 0,
     AndroidOptions androidOptions = const AndroidOptions(),
+    DarwinOptions darwinOptions = const DarwinOptions(),
     WindowsOptions windowsOptions = const WindowsOptions(),
     LinuxOptions linuxOptions = const LinuxOptions(),
     WebOptions webOptions = const WebOptions(),
@@ -52,6 +80,7 @@ class FilePickerDarwin extends FilePickerPlatform {
       allowedExtensions: allowedExtensions,
       onFileLoading: onFileLoading,
       compressionQuality: compressionQuality,
+      darwinOptions: darwinOptions,
     );
     return files.firstOrNull;
   }
@@ -65,6 +94,7 @@ class FilePickerDarwin extends FilePickerPlatform {
     Function(FilePickerStatus)? onFileLoading,
     int compressionQuality = 0,
     AndroidOptions androidOptions = const AndroidOptions(),
+    DarwinOptions darwinOptions = const DarwinOptions(),
     WindowsOptions windowsOptions = const WindowsOptions(),
     LinuxOptions linuxOptions = const LinuxOptions(),
     WebOptions webOptions = const WebOptions(),
@@ -77,6 +107,7 @@ class FilePickerDarwin extends FilePickerPlatform {
       allowedExtensions: allowedExtensions,
       onFileLoading: onFileLoading,
       compressionQuality: compressionQuality,
+      darwinOptions: darwinOptions,
     );
   }
 
@@ -88,26 +119,41 @@ class FilePickerDarwin extends FilePickerPlatform {
     List<String>? allowedExtensions,
     Function(FilePickerStatus)? onFileLoading,
     int compressionQuality = 0,
+    DarwinOptions darwinOptions = const DarwinOptions(),
   }) async {
+    darwinOptions.validate(compressionQuality);
+
     final String typeName = type.name;
+    StreamSubscription<Object?>? eventSubscription;
 
     try {
       if (onFileLoading != null) {
-        _eventSubscription = eventChannel.receiveBroadcastStream().listen((
-          data,
-        ) {
-          if (data is! bool) return;
-          onFileLoading(
-            data ? FilePickerStatus.picking : FilePickerStatus.done,
-          );
-        }, onError: (error) => throw Exception(error));
+        eventSubscription = _statusEvents.listen(
+          (data) {
+            if (data is! bool) return;
+            onFileLoading(
+              data ? FilePickerStatus.picking : FilePickerStatus.done,
+            );
+          },
+          // A status update that fails is not worth failing the call over,
+          // and throwing here only surfaced as an uncaught error.
+          onError: (_) {},
+        );
       }
 
       final List<Map<Object?, Object?>>? result = await methodChannel
           .invokeListMethod<Map<Object?, Object?>>(typeName, {
+            'viewId': ?viewId,
             'allowMultipleSelection': allowMultiple,
             'allowedExtensions': allowedExtensions,
             'compressionQuality': compressionQuality,
+            'assetRepresentationMode':
+                darwinOptions.assetRepresentationMode.name,
+            'acceptLabel': darwinOptions.acceptLabel,
+            'orderedSelection': darwinOptions.orderedSelection,
+            'copyMedia': darwinOptions.copyMedia,
+            'dialogTitle': dialogTitle,
+            'initialDirectory': initialDirectory,
           });
 
       if (result == null) {
@@ -120,11 +166,9 @@ class FilePickerDarwin extends FilePickerPlatform {
       }
 
       return platformFiles;
-    } catch (e) {
-      rethrow;
     } finally {
-      await _eventSubscription?.cancel();
-      _eventSubscription = null;
+      await eventSubscription?.cancel();
+      onFileLoading?.call(FilePickerStatus.done);
     }
   }
 
@@ -138,12 +182,14 @@ class FilePickerDarwin extends FilePickerPlatform {
     try {
       final List<String>? result = await methodChannel
           .invokeListMethod<String>('pickFileAndDirectoryPaths', {
+            'viewId': ?viewId,
             'dialogTitle': dialogTitle,
             'initialDirectory': initialDirectory,
             'allowedExtensions': allowedExtensions,
           });
       return result ?? [];
     } on PlatformException catch (ex) {
+      if (ex.code == _windowNotFound) rethrow;
       print(
         '[$_tag] Could not resolve file and directory paths: ${ex.message}',
       );
@@ -161,8 +207,13 @@ class FilePickerDarwin extends FilePickerPlatform {
     WebOptions webOptions = const WebOptions(),
   }) async {
     try {
-      return await methodChannel.invokeMethod<String>('dir');
+      return await methodChannel.invokeMethod<String>('dir', {
+        'viewId': ?viewId,
+        'dialogTitle': dialogTitle,
+        'initialDirectory': initialDirectory,
+      });
     } on PlatformException catch (ex) {
+      if (ex.code == _windowNotFound) rethrow;
       print('[$_tag] Could not resolve directory path: ${ex.message}');
     }
     return null;
@@ -173,6 +224,30 @@ class FilePickerDarwin extends FilePickerPlatform {
     await methodChannel.invokeMethod<void>('clear');
   }
 
+  /// Skips the macOS App Sandbox entitlement checks performed before showing a dialog.
+  ///
+  /// Only relevant for non-sandboxed macOS apps, which do not declare the
+  /// `com.apple.security.files.user-selected.read-only`/`read-write` entitlements
+  /// and would otherwise be incorrectly blocked by those checks. Call this before
+  /// any other file picking method.
+  ///
+  /// This method does nothing on iOS.
+  ///
+  /// Note: skipping entitlement checks may lead to unexpected behavior if the
+  /// app is actually sandboxed. Use with caution.
+  ///
+  /// ```dart
+  /// if (FilePickerPlatform.instance case final FilePickerDarwin instance) {
+  ///   await instance.skipEntitlementsChecks();
+  /// }
+  /// ```
+  @override
+  Future<void> skipEntitlementsChecks() async {
+    // Only macOS performs App Sandbox entitlement checks, this is a no-op on iOS.
+    if (!Platform.isMacOS) return;
+    await methodChannel.invokeMethod<void>('skipEntitlementsChecks');
+  }
+
   @override
   Future<Uri?> saveFile({
     required String fileName,
@@ -180,6 +255,7 @@ class FilePickerDarwin extends FilePickerPlatform {
     required String mimeType,
     String? dialogTitle,
     String? initialDirectory,
+    List<String>? allowedExtensions,
     Function(FilePickerStatus)? onFileSaving,
     WindowsOptions windowsOptions = const WindowsOptions(),
     LinuxOptions linuxOptions = const LinuxOptions(),
@@ -191,41 +267,48 @@ class FilePickerDarwin extends FilePickerPlatform {
     // the bytes upfront to write a temp file before exporting it through
     // UIDocumentPickerViewController.
     final bool isMacOS = defaultTargetPlatform == TargetPlatform.macOS;
+    StreamSubscription<Object?>? eventSubscription;
 
     try {
       if (onFileSaving != null) {
         onFileSaving(FilePickerStatus.picking);
-        _eventSubscription = eventChannel.receiveBroadcastStream().listen((
-          data,
-        ) {
-          if (data is! bool) return;
-          onFileSaving(data ? FilePickerStatus.picking : FilePickerStatus.done);
-        }, onError: (error) => throw Exception(error));
+        eventSubscription = _statusEvents.listen(
+          (data) {
+            if (data is! bool) return;
+            onFileSaving(
+              data ? FilePickerStatus.picking : FilePickerStatus.done,
+            );
+          },
+          // A status update that fails is not worth failing the call over,
+          // and throwing here only surfaced as an uncaught error.
+          onError: (_) {},
+        );
       }
 
-      final String? savedPath = await methodChannel
-          .invokeMethod<String>("save", {
-            "fileName": fileName,
-            "fileType": mimeType,
-            "initialDirectory": initialDirectory,
-            if (!isMacOS) "bytes": bytes,
-          });
+      final String? savedPath = await methodChannel.invokeMethod<String>(
+        "save",
+        {
+          'viewId': ?viewId,
+          "fileName": fileName,
+          "fileType": mimeType,
+          "initialDirectory": initialDirectory,
+          // Only the macOS panel can limit the file types.
+          if (isMacOS && allowedExtensions != null)
+            "allowedExtensions": allowedExtensions,
+          if (!isMacOS) "bytes": bytes,
+        },
+      );
 
       if (savedPath != null && isMacOS) {
         await File(savedPath).writeAsBytes(bytes);
       }
 
-      if (onFileSaving != null) {
-        onFileSaving(FilePickerStatus.done);
-      }
-
       if (savedPath == null) return null;
-      return Uri.tryParse(savedPath) ?? Uri.file(savedPath);
-    } catch (e) {
-      rethrow;
+      return Uri.file(savedPath);
     } finally {
-      await _eventSubscription?.cancel();
-      _eventSubscription = null;
+      // Also when saving fails, so the app does not stay in the picking state.
+      await eventSubscription?.cancel();
+      onFileSaving?.call(FilePickerStatus.done);
     }
   }
 }

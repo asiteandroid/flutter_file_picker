@@ -1,16 +1,20 @@
-// ignore_for_file: deprecated_member_use, deprecated_member_use_from_same_package
-
 import 'package:file/local.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:file_picker/file_picker_view_scope.dart';
 import 'package:android_file_picker/android_file_picker.dart';
 import 'package:flutter/foundation.dart';
+// Deprecated in favor of package:material_ui, which needs a newer Flutter than
+// CI's oldest one. Migrating is tracked in #2210.
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'dart:typed_data';
 
+import 'byte_accumulator.dart';
 import 'file_picker_results.dart';
 import 'picked_directory_result.dart';
 import 'picked_files_results.dart';
+import 'file_picker_web_options.dart'
+    if (dart.library.js_interop) 'file_picker_web_options_web.dart';
 
 class FilePickerDemo extends StatefulWidget {
   const FilePickerDemo({super.key});
@@ -28,7 +32,6 @@ class _FilePickerDemoState extends State<FilePickerDemo> {
   final _defaultFileNameController = TextEditingController();
   final _dialogTitleController = TextEditingController();
   final _initialDirectoryController = TextEditingController();
-  final _parentWindowController = TextEditingController();
   final _acceptLabelController = TextEditingController();
   final _fileExtensionController = TextEditingController();
   String? _extension;
@@ -37,10 +40,11 @@ class _FilePickerDemoState extends State<FilePickerDemo> {
   bool _lockParentWindow = false;
   bool _userAborted = false;
   bool _multiPick = false;
-  bool _withData = false;
+  bool _orderedSelection = true;
+  bool _copyMedia = true;
+  bool _saveWithDialog = false;
   bool _safPersist = false;
   bool _safReadWrite = false;
-  bool _supportsSafOptions = false;
   String? _streamingProgressText;
   Uint8List? _pickedFileBytes;
   String? _pickedFileBytesSource;
@@ -48,6 +52,16 @@ class _FilePickerDemoState extends State<FilePickerDemo> {
   List<PlatformFile> pickedFiles = [];
 
   bool get _isSaveFileDisabled => _multiPick;
+
+  // Each platform only shows the options it honors.
+  bool _isPlatform(TargetPlatform platform) =>
+      !kIsWeb && defaultTargetPlatform == platform;
+  bool get _isAndroid => _isPlatform(TargetPlatform.android);
+  bool get _isIOS => _isPlatform(TargetPlatform.iOS);
+  bool get _canLockParentWindow =>
+      _isPlatform(TargetPlatform.windows) || _isPlatform(TargetPlatform.linux);
+  bool get _supportsAcceptLabel =>
+      _canLockParentWindow || _isPlatform(TargetPlatform.macOS);
 
   Widget _resultsWidget = const Row(
     children: [
@@ -76,9 +90,7 @@ class _FilePickerDemoState extends State<FilePickerDemo> {
     _fileExtensionController.addListener(
       () => _extension = _fileExtensionController.text,
     );
-    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
-      _supportsSafOptions = true;
-    }
+    _retrieveLostData();
   }
 
   @override
@@ -86,7 +98,6 @@ class _FilePickerDemoState extends State<FilePickerDemo> {
     _defaultFileNameController.dispose();
     _dialogTitleController.dispose();
     _initialDirectoryController.dispose();
-    _parentWindowController.dispose();
     _acceptLabelController.dispose();
     _fileExtensionController.dispose();
     super.dispose();
@@ -100,42 +111,58 @@ class _FilePickerDemoState extends State<FilePickerDemo> {
     try {
       printInDebug("lockParentWindow: $_lockParentWindow");
       if (_multiPick) {
-        pickedFiles = await FilePicker.pickFiles(
+        pickedFiles = await FilePickerViewScope.of(context).pickFiles(
           type: _pickingType,
-          allowMultiple: true,
           onFileLoading: _onFileLoading,
           allowedExtensions: _allowedExtensionsFromInput(),
           dialogTitle: _dialogTitleController.text,
           initialDirectory: _initialDirectoryController.text,
-          windowsOptions: WindowsOptions(lockParentWindow: _lockParentWindow),
+          windowsOptions: WindowsOptions(
+            lockParentWindow: _lockParentWindow,
+            acceptLabel: _acceptLabelFromInput(),
+          ),
           linuxOptions: LinuxOptions(
             lockParentWindow: _lockParentWindow,
             acceptLabel: _acceptLabelFromInput(),
           ),
-          withData: _withData,
-          androidSafOptions: _androidSafOptionsFromFlags(),
+          darwinOptions: DarwinOptions(
+            acceptLabel: _acceptLabelFromInput(),
+            orderedSelection: _orderedSelection,
+            copyMedia: _copyMedia,
+          ),
+          androidOptions:
+              _androidSafOptionsFromFlags() ?? const AndroidOptions(),
         );
         printInDebug("pickedFiles: $pickedFiles");
       } else {
-        final file = await FilePicker.pickFile(
+        final file = await FilePickerViewScope.of(context).pickFile(
           type: _pickingType,
           onFileLoading: _onFileLoading,
           allowedExtensions: _allowedExtensionsFromInput(),
           dialogTitle: _dialogTitleController.text,
           initialDirectory: _initialDirectoryController.text,
-          windowsOptions: WindowsOptions(lockParentWindow: _lockParentWindow),
+          windowsOptions: WindowsOptions(
+            lockParentWindow: _lockParentWindow,
+            acceptLabel: _acceptLabelFromInput(),
+          ),
           linuxOptions: LinuxOptions(
             lockParentWindow: _lockParentWindow,
             acceptLabel: _acceptLabelFromInput(),
           ),
-          androidSafOptions: _androidSafOptionsFromFlags(),
+          darwinOptions: DarwinOptions(
+            acceptLabel: _acceptLabelFromInput(),
+            orderedSelection: _orderedSelection,
+            copyMedia: _copyMedia,
+          ),
+          androidOptions:
+              _androidSafOptionsFromFlags() ?? const AndroidOptions(),
         );
         printInDebug("pickedFile: $file");
         pickedFiles = file != null ? [file] : [];
       }
       hasUserAborted = pickedFiles.isEmpty;
     } on PlatformException catch (e) {
-      _logException('Unsupported operation: $e');
+      _logException('Pick failed: $e');
     } catch (e) {
       _logException(e.toString());
     }
@@ -145,25 +172,53 @@ class _FilePickerDemoState extends State<FilePickerDemo> {
       _isLoading = false;
       _userAborted = hasUserAborted;
 
-      void updateResults() {
-        _resultsWidget = PickedFilesResults(
-          pickedFiles: pickedFiles,
-          onRemoveAndroidFile:
-              (int index, AndroidPlatformFile androidPlatformFile) {
-                androidPlatformFile.safHandle?.releaseGrant();
-                _scaffoldMessengerKey.currentState?.showSnackBar(
-                  const SnackBar(content: Text("SAF Permission Released!")),
-                );
-                setState(() {
-                  pickedFiles.removeAt(index);
-                  updateResults();
-                });
-              },
-        );
-      }
-
-      updateResults();
+      _updatePickedFilesResults();
     });
+  }
+
+  void _updatePickedFilesResults() {
+    _resultsWidget = PickedFilesResults(
+      pickedFiles: pickedFiles,
+      onRemoveAndroidFile:
+          (int index, AndroidPlatformFile androidPlatformFile) {
+            androidPlatformFile.safHandle?.releaseGrant();
+            _scaffoldMessengerKey.currentState?.showSnackBar(
+              const SnackBar(content: Text("SAF Permission Released!")),
+            );
+            setState(() {
+              pickedFiles.removeAt(index);
+              _updatePickedFilesResults();
+            });
+          },
+    );
+  }
+
+  /// Recovers files picked before Android destroyed the activity, for example
+  /// with "Don't keep activities" enabled in the developer options.
+  Future<void> _retrieveLostData() async {
+    final lost = switch (FilePickerPlatform.instance) {
+      final FilePickerAndroid android => await android.retrieveLostData(),
+      _ => null,
+    };
+    if (lost == null || !mounted) return;
+
+    if (lost.exception case final error?) {
+      _logException('Could not recover the lost pick: ${error.message}');
+      return;
+    }
+
+    setState(() {
+      pickedFiles = lost.files;
+      _updatePickedFilesResults();
+    });
+    _scaffoldMessengerKey.currentState?.showSnackBar(
+      SnackBar(
+        content: Text(
+          'Recovered ${lost.files.length} file(s) picked before the app was '
+          'restarted',
+        ),
+      ),
+    );
   }
 
   void _pickFileAndDirectoryPaths() async {
@@ -172,15 +227,16 @@ class _FilePickerDemoState extends State<FilePickerDemo> {
     _resetState();
 
     try {
-      pickedFilesAndDirectories = await FilePicker.pickFileAndDirectoryPaths(
-        dialogTitle: _dialogTitleController.text,
-        type: _pickingType,
-        allowedExtensions: _allowedExtensionsFromInput(),
-        initialDirectory: _initialDirectoryController.text,
-      );
+      pickedFilesAndDirectories = await FilePickerViewScope.of(context)
+          .pickFileAndDirectoryPaths(
+            dialogTitle: _dialogTitleController.text,
+            type: _pickingType,
+            allowedExtensions: _allowedExtensionsFromInput(),
+            initialDirectory: _initialDirectoryController.text,
+          );
       hasUserAborted = pickedFilesAndDirectories.isEmpty;
     } on PlatformException catch (e) {
-      _logException('Unsupported operation: $e');
+      _logException('Pick failed: $e');
     } catch (e) {
       _logException(e.toString());
     }
@@ -223,7 +279,7 @@ class _FilePickerDemoState extends State<FilePickerDemo> {
         const SnackBar(content: Text('Temporary files removed with success.')),
       );
     } on PlatformException catch (e) {
-      _logException('Unsupported operation: $e');
+      _logException('Clearing temporary files failed: $e');
     } catch (e) {
       _logException(e.toString());
     }
@@ -238,16 +294,25 @@ class _FilePickerDemoState extends State<FilePickerDemo> {
     _resetState();
 
     try {
-      pickedDirectoryPath = await FilePicker.getDirectoryPath(
-        dialogTitle: _dialogTitleController.text,
-        initialDirectory: _initialDirectoryController.text,
-        windowsOptions: WindowsOptions(lockParentWindow: _lockParentWindow),
-        linuxOptions: LinuxOptions(lockParentWindow: _lockParentWindow),
-        androidSafOptions: _androidSafOptionsFromFlags(),
-      );
-      hasUserAborted = pickedDirectoryPath == null;
+      final pickedDirectory = await FilePickerViewScope.of(context)
+          .pickDirectory(
+            dialogTitle: _dialogTitleController.text,
+            initialDirectory: _initialDirectoryController.text,
+            windowsOptions: WindowsOptions(lockParentWindow: _lockParentWindow),
+            linuxOptions: LinuxOptions(lockParentWindow: _lockParentWindow),
+            androidOptions:
+                _androidSafOptionsFromFlags() ?? const AndroidOptions(),
+          );
+      // A file URI is shown as a path. On Android the result is a content://
+      // URI, which is shown as it is.
+      pickedDirectoryPath = switch (pickedDirectory) {
+        null => null,
+        Uri(scheme: 'file') => pickedDirectory.toFilePath(),
+        _ => pickedDirectory.toString(),
+      };
+      hasUserAborted = pickedDirectory == null;
     } on PlatformException catch (e) {
-      _logException('Unsupported operation: $e');
+      _logException('Picking a folder failed: $e');
     } catch (e) {
       _logException(e.toString());
     }
@@ -311,19 +376,20 @@ class _FilePickerDemoState extends State<FilePickerDemo> {
     _resetState();
 
     try {
-      pickedSaveFileUri = await FilePicker.saveFile(
-        allowedExtensions: _allowedExtensionsFromInput(),
-        type: _pickingType,
+      pickedSaveFileUri = await FilePickerViewScope.of(context).saveFile(
+        mimeType: 'application/octet-stream',
         dialogTitle: _dialogTitleController.text,
         fileName: targetFileName,
         initialDirectory: _initialDirectoryController.text,
+        allowedExtensions: _allowedExtensionsFromInput(),
         windowsOptions: WindowsOptions(lockParentWindow: _lockParentWindow),
         linuxOptions: LinuxOptions(lockParentWindow: _lockParentWindow),
+        webOptions: filePickerWebOptions(useDialog: _saveWithDialog),
         bytes: bytes,
       );
       hasUserAborted = pickedSaveFileUri == null;
     } on PlatformException catch (e) {
-      _logException('Unsupported operation: $e');
+      _logException('Save failed: $e');
     } catch (e) {
       _logException(e.toString());
     }
@@ -366,7 +432,7 @@ class _FilePickerDemoState extends State<FilePickerDemo> {
 
     int total = 0;
     int chunks = 0;
-    final bytes = BytesBuilder(copy: false);
+    final bytes = ByteAccumulator(length: file.lengthSync());
 
     try {
       await for (final chunk in file.readAsByteStream()) {
@@ -549,35 +615,26 @@ class _FilePickerDemoState extends State<FilePickerDemo> {
         child: TextField(
           decoration: const InputDecoration(
             border: OutlineInputBorder(),
-            labelText: 'Custom Parent Window (e.g. x11:0x... or HWND int)',
-          ),
-          controller: _parentWindowController,
-        ),
-      ),
-      SizedBox(
-        width: 400,
-        child: TextField(
-          decoration: const InputDecoration(
-            border: OutlineInputBorder(),
             labelText: 'Default File Name',
           ),
           controller: _defaultFileNameController,
         ),
       ),
-      SizedBox(
-        width: 400,
-        child: TextField(
-          decoration: const InputDecoration(
-            border: OutlineInputBorder(),
-            labelText: 'Accept Label (Linux)',
+      if (_supportsAcceptLabel)
+        SizedBox(
+          width: 400,
+          child: TextField(
+            decoration: const InputDecoration(
+              border: OutlineInputBorder(),
+              labelText: 'Accept Label',
+            ),
+            controller: _acceptLabelController,
           ),
-          controller: _acceptLabelController,
         ),
-      ),
       SizedBox(
         width: 400,
         child: DropdownButtonFormField<FileType>(
-          value: _pickingType,
+          initialValue: _pickingType,
           icon: const Icon(Icons.expand_more),
           alignment: Alignment.centerLeft,
           decoration: const InputDecoration(border: OutlineInputBorder()),
@@ -612,14 +669,15 @@ class _FilePickerDemoState extends State<FilePickerDemo> {
     ];
 
     final optionsFields = <Widget>[
-      SizedBox(
-        width: 400.0,
-        child: SwitchListTile.adaptive(
-          title: const Text('Lock parent window', textAlign: TextAlign.left),
-          onChanged: (value) => setState(() => _lockParentWindow = value),
-          value: _lockParentWindow,
+      if (_canLockParentWindow)
+        SizedBox(
+          width: 400.0,
+          child: SwitchListTile.adaptive(
+            title: const Text('Lock parent window', textAlign: TextAlign.left),
+            onChanged: (value) => setState(() => _lockParentWindow = value),
+            value: _lockParentWindow,
+          ),
         ),
-      ),
       ConstrainedBox(
         constraints: const BoxConstraints.tightFor(width: 400.0),
         child: SwitchListTile.adaptive(
@@ -633,55 +691,70 @@ class _FilePickerDemoState extends State<FilePickerDemo> {
           value: _multiPick,
         ),
       ),
-      ConstrainedBox(
-        constraints: const BoxConstraints.tightFor(width: 400.0),
-        child: SwitchListTile.adaptive(
-          title: const Text('Load file data to memory (withData)'),
-          subtitle: const Text(
-            'Disable this for large or multiple files. Prefer withReadStream.',
-          ),
-          onChanged: (value) => setState(() => _withData = value),
-          value: _withData,
-        ),
-      ),
-      if (_multiPick && _withData)
-        const SizedBox(
-          width: 400.0,
-          child: ListTile(
-            dense: true,
-            leading: Icon(Icons.warning_amber_rounded, color: Colors.amber),
-            title: Text('Large multi-picks may run out of memory'),
-            subtitle: Text(
-              'Use withData = false and withReadStream for safety.',
+      if (_isIOS) ...[
+        ConstrainedBox(
+          constraints: const BoxConstraints.tightFor(width: 400.0),
+          child: SwitchListTile.adaptive(
+            title: const Text(
+              'Ordered selection (iOS photo library)',
+              textAlign: TextAlign.left,
             ),
+            onChanged: (value) => setState(() => _orderedSelection = value),
+            value: _orderedSelection,
           ),
         ),
-      ConstrainedBox(
-        constraints: const BoxConstraints.tightFor(width: 400.0),
-        child: SwitchListTile.adaptive(
-          title: const Text(
-            'SAF Persist (Android 10+)',
-            textAlign: TextAlign.left,
+        ConstrainedBox(
+          constraints: const BoxConstraints.tightFor(width: 400.0),
+          child: SwitchListTile.adaptive(
+            title: const Text(
+              'Copy media (iOS photo library)',
+              textAlign: TextAlign.left,
+            ),
+            onChanged: (value) => setState(() => _copyMedia = value),
+            value: _copyMedia,
           ),
-          onChanged: _supportsSafOptions
-              ? (value) => setState(() => _safPersist = value)
-              : null,
-          value: _safPersist,
         ),
-      ),
-      ConstrainedBox(
-        constraints: const BoxConstraints.tightFor(width: 400.0),
-        child: SwitchListTile.adaptive(
-          title: const Text(
-            'SAF ReadWrite (Android 10+)',
-            textAlign: TextAlign.left,
+      ],
+      if (kIsWeb)
+        ConstrainedBox(
+          constraints: const BoxConstraints.tightFor(width: 400.0),
+          child: SwitchListTile.adaptive(
+            title: Text(
+              supportsSaveDialog
+                  ? 'Save with dialog (web)'
+                  : 'Save with dialog is not supported by your browser',
+              textAlign: TextAlign.left,
+            ),
+            onChanged: supportsSaveDialog
+                ? (value) => setState(() => _saveWithDialog = value)
+                : null,
+            value: _saveWithDialog,
           ),
-          onChanged: _supportsSafOptions
-              ? (value) => setState(() => _safReadWrite = value)
-              : null,
-          value: _safReadWrite,
         ),
-      ),
+      if (_isAndroid) ...[
+        ConstrainedBox(
+          constraints: const BoxConstraints.tightFor(width: 400.0),
+          child: SwitchListTile.adaptive(
+            title: const Text(
+              'SAF Persist (Android 10+)',
+              textAlign: TextAlign.left,
+            ),
+            onChanged: (value) => setState(() => _safPersist = value),
+            value: _safPersist,
+          ),
+        ),
+        ConstrainedBox(
+          constraints: const BoxConstraints.tightFor(width: 400.0),
+          child: SwitchListTile.adaptive(
+            title: const Text(
+              'SAF ReadWrite (Android 10+)',
+              textAlign: TextAlign.left,
+            ),
+            onChanged: (value) => setState(() => _safReadWrite = value),
+            value: _safReadWrite,
+          ),
+        ),
+      ],
     ];
 
     final actionButtons = <Widget>[

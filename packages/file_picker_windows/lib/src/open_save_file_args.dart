@@ -1,5 +1,3 @@
-import 'dart:isolate';
-
 import 'package:file_picker_platform_interface/file_picker_platform_interface.dart';
 import 'package:meta/meta.dart';
 
@@ -7,7 +5,6 @@ import 'package:meta/meta.dart';
 @internal
 class OpenSaveFileArgs {
   OpenSaveFileArgs({
-    required this.port,
     this.defaultFileName,
     this.dialogTitle,
     this.initialDirectory,
@@ -17,10 +14,9 @@ class OpenSaveFileArgs {
     this.lockParentWindow = false,
     this.confirmOverwrite = false,
     this.parentWindowHandle,
+    this.acceptLabel,
+    this.addToRecent = false,
   });
-
-  /// SendPort used to reply to the main isolate.
-  final SendPort port;
 
   /// Default file name suggested in the save dialog.
   final String? defaultFileName;
@@ -48,4 +44,10 @@ class OpenSaveFileArgs {
 
   /// The HWND handle of the parent window.
   final int? parentWindowHandle;
+
+  /// The label for the dialog's confirm ("OK") button.
+  final String? acceptLabel;
+
+  /// Whether the picked items are added to the Windows recent documents list.
+  final bool addToRecent;
 }

@@ -12,13 +12,30 @@ final class IOSFilePickerHandler: NSObject,
     UIDocumentPickerDelegate,
     UIAdaptivePresentationControllerDelegate {
 
+    private weak var registrar: FlutterPluginRegistrar?
+
     private var result: FlutterResult?
     private var eventSink: FlutterEventSink?
     private var allowMultipleSelection = false
-    private var loadDataToMemory = false
+    private var assetRepresentationMode = PHPickerConfiguration.AssetRepresentationMode.automatic
+    private var orderedSelection = true
+    private var copyMedia = true
     private var isDirectoryPicker = false
     private var isFileAndDirectoryPicker = false
     private var isSaveFile = false
+    /// The temporary file `saveFile` exports, which only lives until the
+    /// request ends.
+    private var exportFile: URL?
+    /// The picker shown for the pending request, to tell a request that is
+    /// still open from one whose picker went away without a callback.
+    private weak var presentedPicker: UIViewController?
+    private var pickerWasPresented = false
+    private var isLoadingPickedItems = false
+    private let loader = PickLoader()
+
+    init(registrar: FlutterPluginRegistrar) {
+        self.registrar = registrar
+    }
 
     func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         if call.method == "clear" {
@@ -28,15 +45,26 @@ final class IOSFilePickerHandler: NSObject,
         }
 
         if self.result != nil {
-            result(
-                FlutterError(
-                    code: "multiple_request",
-                    message: "Cancelled by a second request",
-                    details: nil))
-            return
+            let isStale = PendingRequest.isStale(
+                wasPresented: pickerWasPresented,
+                isStillPresented: presentedPicker?.presentingViewController != nil,
+                isLoadingPickedItems: isLoadingPickedItems)
+            guard isStale else {
+                result(
+                    FlutterError(
+                        code: "multiple_request",
+                        message: "Cancelled by a second request",
+                        details: nil))
+                return
+            }
+            // The previous picker is gone without telling us, so its request
+            // completes as cancelled instead of blocking this one (#2291).
+            finishCurrentRequest(nil)
         }
 
         self.result = result
+        presentedPicker = nil
+        pickerWasPresented = false
 
         if call.method == "dir" {
             isDirectoryPicker = true
@@ -60,7 +88,10 @@ final class IOSFilePickerHandler: NSObject,
 
         allowMultipleSelection =
             (arguments["allowMultipleSelection"] as? Bool) ?? false
-        loadDataToMemory = (arguments["withData"] as? Bool) ?? false
+        assetRepresentationMode = resolveAssetRepresentationMode(
+            arguments["assetRepresentationMode"] as? String)
+        orderedSelection = (arguments["orderedSelection"] as? Bool) ?? true
+        copyMedia = (arguments["copyMedia"] as? Bool) ?? true
 
         switch call.method {
         case "any":
@@ -143,37 +174,32 @@ final class IOSFilePickerHandler: NSObject,
             return
         }
 
-        eventSink?(true)
-        let group = DispatchGroup()
-        var resolved = Array<[String: Any]?>(repeating: nil, count: results.count)
-        let resolvedLock = NSLock()
-
-        for (index, item) in results.enumerated() {
-            group.enter()
-            item.itemProvider.loadFileRepresentation(
-                forTypeIdentifier: UTType.item.identifier
-            ) { [weak self] url, _ in
-                defer { group.leave() }
-                guard let self, let sourceURL = url,
-                      let copiedURL = self.copyToTemporaryDirectory(sourceURL)
-                else {
-                    return
-                }
-                if let fileInfo = self.makeFileInfo(from: copiedURL) {
-                    resolvedLock.lock()
-                    resolved[index] = fileInfo
-                    resolvedLock.unlock()
-                }
+        let preferringCompatible = assetRepresentationMode == .compatible
+        // Without a copy, only the photo library identifier is returned, so
+        // apps can open the original asset later without duplicating storage.
+        if !copyMedia {
+            let assets = results.compactMap {
+                loader.assetInfo(for: $0, preferringCompatible: preferringCompatible)
             }
+            complete(currentResult, pickedCount: results.count, loaded: assets)
+            result = nil
+            return
         }
 
-        group.notify(queue: .main) { [weak self] in
+        eventSink?(true)
+        isLoadingPickedItems = true
+        loader.loadMedia(results, preferringCompatible: preferringCompatible) {
+            [weak self] loaded, failures in
             guard let self else {
                 return
             }
+            isLoadingPickedItems = false
             eventSink?(false)
-            let orderedResolved = resolved.compactMap { $0 }
-            currentResult(orderedResolved.isEmpty ? nil : orderedResolved)
+            complete(
+                currentResult,
+                pickedCount: results.count,
+                loaded: loaded,
+                failures: failures)
             result = nil
         }
     }
@@ -182,8 +208,27 @@ final class IOSFilePickerHandler: NSObject,
         finishCurrentRequest(nil)
     }
 
-    func presentationControllerWillDismiss(_: UIPresentationController) {
-        finishCurrentRequest(nil)
+    func presentationControllerWillDismiss(
+        _ presentationController: UIPresentationController
+    ) {
+        // UIKit calls this as soon as the user starts pulling the sheet down,
+        // even if they let it spring back, so finishing right away would
+        // report a cancellation while the picker is still open and drop the
+        // later selection. Wait for the dismissal to end instead. A fast swipe
+        // may never reach presentationControllerDidDismiss, so this still
+        // finishes the request when the dismissal completes.
+        guard
+            let coordinator = presentationController.presentedViewController
+                .transitionCoordinator
+        else {
+            finishCurrentRequest(nil)
+            return
+        }
+        coordinator.animate(alongsideTransition: nil) { [weak self] context in
+            if !context.isCancelled {
+                self?.finishCurrentRequest(nil)
+            }
+        }
     }
 
     func presentationControllerDidDismiss(
@@ -205,6 +250,7 @@ final class IOSFilePickerHandler: NSObject,
             currentResult(urls.first?.path)
             result = nil
             isSaveFile = false
+            discardExport()
             return
         }
 
@@ -222,25 +268,56 @@ final class IOSFilePickerHandler: NSObject,
             return
         }
 
-        var resolved: [[String: Any]] = []
-
-        for sourceURL in urls {
-            guard let copiedURL = copyToTemporaryDirectory(sourceURL),
-                  let fileInfo = makeFileInfo(from: copiedURL)
-            else {
-                continue
-            }
-            resolved.append(fileInfo)
-        }
-
-        currentResult(resolved.isEmpty ? nil : resolved)
+        let documents = loader.moveDocuments(urls)
+        complete(
+            currentResult,
+            pickedCount: urls.count,
+            loaded: documents.loaded,
+            failures: documents.failures)
         result = nil
+    }
+
+    /// Completes a pick of `pickedCount` items with the ones that could be
+    /// `loaded`, following `PickOutcome`. `failures` holds why the others
+    /// could not be, where an error was available.
+    private func complete(
+        _ currentResult: FlutterResult,
+        pickedCount: Int,
+        loaded: [[String: Any]],
+        failures: [LoadFailure] = []
+    ) {
+        switch PickOutcome.resolve(pickedCount: pickedCount, loaded: loaded) {
+        case .cancelled:
+            currentResult(nil)
+        case .loaded(let items):
+            currentResult(items)
+        case .loadFailed:
+            currentResult(loadFailedError(failures))
+        }
+    }
+
+    /// The error for a pick where the user picked at least one item but none
+    /// could be loaded, for example photos only stored in iCloud while the
+    /// device is offline, or a device with no space left for the copy.
+    /// Completing with `nil` instead would look like a cancellation to the app.
+    ///
+    /// `details` lists one `LoadFailure.details` map per item that failed with
+    /// an error, in pick order, so the app can tell those causes apart. It is
+    /// empty when no error was available, for example with `copyMedia: false`.
+    private func loadFailedError(_ failures: [LoadFailure]) -> FlutterError {
+        FlutterError(
+            code: "load_failed",
+            message: "None of the picked items could be loaded.",
+            details: failures.sorted { $0.index < $1.index }.map(\.details))
     }
 
     private func presentMediaPicker(type: String, allowsMultipleSelection: Bool) {
         var configuration = PHPickerConfiguration(photoLibrary: .shared())
+        configuration.preferredAssetRepresentationMode = assetRepresentationMode
         configuration.selectionLimit = allowsMultipleSelection ? 0 : 1
-        if #available(iOS 15.0, *) {
+        // Ordered selection keeps the results in the order the user picked
+        // them, but disables swipe to select, so apps can opt out.
+        if orderedSelection, #available(iOS 15.0, *) {
             configuration.selection = .ordered
         }
 
@@ -256,7 +333,7 @@ final class IOSFilePickerHandler: NSObject,
         let picker = PHPickerViewController(configuration: configuration)
         picker.delegate = self
         picker.presentationController?.delegate = self
-        topViewController()?.present(picker, animated: true)
+        present(picker)
     }
 
     private func presentDocumentPicker(
@@ -270,27 +347,30 @@ final class IOSFilePickerHandler: NSObject,
         picker.delegate = self
         picker.presentationController?.delegate = self
         picker.allowsMultipleSelection = allowsMultipleSelection
-        topViewController()?.present(picker, animated: true)
+        present(picker)
     }
 
     private func saveFile(_ arguments: [String: Any]) {
         isSaveFile = true
         let fileName = (arguments["fileName"] as? String) ?? ""
         let bytes = arguments["bytes"] as? FlutterStandardTypedData
-        let tempFile = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent(fileName)
+        let tempFile = PickerTemporaryFiles.uniqueExportURL(fileName: fileName)
+        exportFile = tempFile
 
         eventSink?(true)
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
-                let fileManager = FileManager.default
-                if fileManager.fileExists(atPath: tempFile.path) {
-                    try fileManager.removeItem(at: tempFile)
+                guard let data = bytes?.data else {
+                    throw NSError(
+                        domain: "file_picker", code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "File bytes are missing."])
                 }
-                if let data = bytes?.data {
-                    try data.write(to: tempFile, options: .atomic)
-                }
+                try FileManager.default.createDirectory(
+                    at: tempFile.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try data.write(to: tempFile, options: .atomic)
             } catch {
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
@@ -302,6 +382,7 @@ final class IOSFilePickerHandler: NSObject,
                             details: nil))
                     self.result = nil
                     self.isSaveFile = false
+                    self.discardExport()
                 }
                 return
             }
@@ -313,7 +394,7 @@ final class IOSFilePickerHandler: NSObject,
                     asCopy: true)
                 picker.delegate = self
                 picker.presentationController?.delegate = self
-                self.topViewController()?.present(picker, animated: true)
+                self.present(picker)
             }
         }
     }
@@ -325,24 +406,39 @@ final class IOSFilePickerHandler: NSObject,
         }
     }
 
-    private func clearTemporaryFiles() -> Bool {
-        let tmpDirectory = NSTemporaryDirectory()
+    private func resolveAssetRepresentationMode(
+        _ value: String?
+    ) -> PHPickerConfiguration.AssetRepresentationMode {
+        switch value {
+        case "current":
+            return .current
+        case "compatible":
+            return .compatible
+        default:
+            return .automatic
+        }
+    }
 
+    private func clearTemporaryFiles() -> Bool {
         do {
-            let files = try FileManager.default.contentsOfDirectory(atPath: tmpDirectory)
-            for file in files {
-                let filePath = (tmpDirectory as NSString).appendingPathComponent(file)
-                try FileManager.default.removeItem(atPath: filePath)
-            }
+            try PickerTemporaryFiles.clear(keeping: exportFile)
             return true
         } catch {
             return false
         }
     }
+    
+    private func getKeyWindow() -> UIWindow? {
+        if #available(iOS 15.0, *) {
+            return self.registrar?.viewController?.view.window?.windowScene?.keyWindow
+        } else {
+            return self.registrar?.viewController?.view.window?.windowScene?.windows
+                .filter({ $0.isKeyWindow }).first
+        }
+    }
 
     private func topViewController() -> UIViewController? {
-        let window = UIApplication.shared.windows.first { $0.isKeyWindow }
-        var topController = window?.rootViewController
+        var topController = getKeyWindow()?.rootViewController
 
         while topController?.presentedViewController != nil {
             topController = topController?.presentedViewController
@@ -351,42 +447,19 @@ final class IOSFilePickerHandler: NSObject,
         return topController
     }
 
-    private func copyToTemporaryDirectory(_ sourceURL: URL) -> URL? {
-        let destinationURL = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent(sourceURL.lastPathComponent)
-
-        do {
-            if FileManager.default.fileExists(atPath: destinationURL.path) {
-                try FileManager.default.removeItem(at: destinationURL)
-            }
-            try FileManager.default.copyItem(at: sourceURL, to: destinationURL)
-            return destinationURL
-        } catch {
-            return nil
-        }
+    /// Shows `picker` for the pending request and remembers it.
+    private func present(_ picker: UIViewController) {
+        presentedPicker = picker
+        pickerWasPresented = true
+        topViewController()?.present(picker, animated: true)
     }
 
-    private func makeFileInfo(from fileURL: URL) -> [String: Any]? {
-        do {
-            let values = try fileURL.resourceValues(forKeys: [.fileSizeKey])
-            let size = values.fileSize ?? 0
-            let data = loadDataToMemory ? try Data(contentsOf: fileURL) : nil
-
-            var fileInfo: [String: Any] = [
-                "path": fileURL.path,
-                "identifier": fileURL.absoluteString,
-                "name": fileURL.lastPathComponent,
-                "size": size,
-            ]
-
-            if let data {
-                fileInfo["bytes"] = FlutterStandardTypedData(bytes: data)
-            }
-
-            return fileInfo
-        } catch {
-            return nil
-        }
+    /// Deletes the temporary file of a save once its request is over, after a
+    /// save, a cancel or a failure. `asCopy` gives the destination its own copy.
+    private func discardExport() {
+        guard let file = exportFile else { return }
+        exportFile = nil
+        PickerTemporaryFiles.removeExport(file)
     }
 
     private func finishCurrentRequest(_ value: Any?) {
@@ -397,12 +470,32 @@ final class IOSFilePickerHandler: NSObject,
         if isSaveFile {
             eventSink?(false)
             isSaveFile = false
+            discardExport()
         }
 
         isDirectoryPicker = false
         isFileAndDirectoryPicker = false
         result = nil
         currentResult(value)
+    }
+}
+
+extension PHPickerResult: PickedMediaItem {
+    var suggestedName: String? {
+        itemProvider.suggestedName
+    }
+
+    var registeredTypeIdentifiers: [String] {
+        itemProvider.registeredTypeIdentifiers
+    }
+
+    func loadFile(
+        forTypeIdentifier typeIdentifier: String,
+        completion: @escaping (URL?, Error?) -> Void
+    ) {
+        itemProvider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { url, error in
+            completion(url, error)
+        }
     }
 }
 #endif
