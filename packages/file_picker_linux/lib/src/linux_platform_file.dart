@@ -50,14 +50,23 @@ base class LinuxPlatformFile extends PlatformFile {
     return XFile(uri.toString(), name: name);
   }
 
+  /// Only known when this file was created with its bytes already in hand.
+  ///
+  /// XDG Desktop Portals return a path and no size, so a picked file reports
+  /// `null` here and [length] has to read the file to answer.
   @override
-  Future<int> length() async {
+  int? lengthSync() {
+    return _bytesLength;
+  }
+
+  @override
+  Future<int?> length() async {
     final len = _bytesLength;
-    if (len != null && len > 0) return len;
+    if (len != null) return len;
     try {
       return await xFile.length();
     } catch (_) {
-      return 0;
+      return null;
     }
   }
 

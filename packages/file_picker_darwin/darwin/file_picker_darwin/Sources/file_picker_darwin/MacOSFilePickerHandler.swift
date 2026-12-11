@@ -13,6 +13,8 @@ private extension CFString {
         "com.apple.security.files.user-selected.read-only" as CFString
     static let securityFilesUserSelectedReadWrite =
         "com.apple.security.files.user-selected.read-write" as CFString
+    static let securityAppSandbox =
+        "com.apple.security.app-sandbox" as CFString
 }
 
 final class MacOSFilePickerHandler: NSObject, FlutterStreamHandler {
@@ -61,59 +63,83 @@ final class MacOSFilePickerHandler: NSObject, FlutterStreamHandler {
         }
     }
 
+    /// Runs `checkEntitlement` on a background queue (Security framework calls are
+    /// synchronous and were causing a brief main-thread stall), then hops back to the
+    /// main queue: either delivering the entitlement error, or calling
+    /// `onEntitlementGranted` to build and present the dialog.
+    private func withEntitlementCheck(
+        requiredMode: EntitlementMode,
+        result: @escaping FlutterResult,
+        onEntitlementGranted: @escaping () -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let entitlementError = self.checkEntitlement(requiredMode: requiredMode)
+
+            DispatchQueue.main.async {
+                if let entitlementError {
+                    result(entitlementError)
+                    return
+                }
+                onEntitlementGranted()
+            }
+        }
+    }
+
     private func handleFileSelection(
         _ call: FlutterMethodCall,
         result: @escaping FlutterResult
     ) {
-        if let entitlementError = checkEntitlement(requiredMode: .readOrWrite) {
-            result(entitlementError)
-            return
-        }
-        let dialog = NSOpenPanel()
-        let args = (call.arguments as? [String: Any]) ?? [:]
+        withEntitlementCheck(requiredMode: .readOrWrite, result: result) { [weak self] in
+            guard let self else { return }
 
-        if let initialDirectory = args["initialDirectory"] as? String,
-           !initialDirectory.isEmpty {
-            dialog.directoryURL = URL(fileURLWithPath: initialDirectory)
-        }
-        if let title = args["dialogTitle"] as? String {
-            dialog.title = title
-            dialog.message = title
-        }
-        dialog.showsHiddenFiles = false
-        let allowMultiple = (args["allowMultipleSelection"] as? Bool) ?? (args["allowMultiple"] as? Bool) ?? false
-        dialog.allowsMultipleSelection = allowMultiple
-        dialog.canChooseDirectories = false
-        dialog.canChooseFiles = true
-        let extensions = args["allowedExtensions"] as? [String] ?? []
-        applyExtensions(dialog, extensions, method: call.method)
+            let dialog = NSOpenPanel()
+            let args = (call.arguments as? [String: Any]) ?? [:]
 
-        guard let appWindow = getFlutterWindow() else {
-            result(nil)
-            return
-        }
-
-        dialog.beginSheetModal(for: appWindow) { response in
-            if response != .OK {
-                result(nil)
-                return
+            if let initialDirectory = args["initialDirectory"] as? String,
+               !initialDirectory.isEmpty {
+                dialog.directoryURL = URL(fileURLWithPath: initialDirectory)
+            } else if let fallbackDirectory = self.defaultDirectoryURL() {
+                dialog.directoryURL = fallbackDirectory
             }
-
-            let fileMaps = dialog.urls.compactMap { url -> [String: Any]? in
-                let path = url.path
-                let name = url.lastPathComponent
-                let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
-                return [
-                    "path": path,
-                    "name": name,
-                    "size": size
-                ]
+            if let title = args["dialogTitle"] as? String {
+                dialog.title = title
+                dialog.message = title
             }
+            if let acceptLabel = args["acceptLabel"] as? String, !acceptLabel.isEmpty {
+                dialog.prompt = acceptLabel
+            }
+            dialog.showsHiddenFiles = false
+            let allowMultiple = (args["allowMultipleSelection"] as? Bool) ?? (args["allowMultiple"] as? Bool) ?? false
+            dialog.allowsMultipleSelection = allowMultiple
+            dialog.canChooseDirectories = false
+            dialog.canChooseFiles = true
+            // Bundle-like directories (e.g. .app, .fcpbundle) should be selectable
+            // as files, matching how Finder and other native apps present them.
+            dialog.treatsFilePackagesAsDirectories = false
+            let extensions = args["allowedExtensions"] as? [String] ?? []
+            self.applyExtensions(dialog, extensions, method: call.method)
 
-            if fileMaps.isEmpty {
-                result(nil)
-            } else {
-                result(fileMaps)
+            self.present(dialog, viewId: (args["viewId"] as? NSNumber)?.int64Value, result: result) { response in
+                if response != .OK {
+                    result(nil)
+                    return
+                }
+
+                let fileMaps = dialog.urls.compactMap { url -> [String: Any]? in
+                    let path = url.path
+                    let name = url.lastPathComponent
+                    let size = try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int64
+                    var info: [String: Any] = ["path": path, "name": name]
+                    if let size { info["size"] = size }
+                    return info
+                }
+
+                if fileMaps.isEmpty {
+                    result(nil)
+                } else {
+                    result(fileMaps)
+                }
             }
         }
     }
@@ -122,47 +148,46 @@ final class MacOSFilePickerHandler: NSObject, FlutterStreamHandler {
         _ call: FlutterMethodCall,
         result: @escaping FlutterResult
     ) {
-        if let entitlementError = checkEntitlement(requiredMode: .readOrWrite) {
-            result(entitlementError)
-            return
-        }
+        withEntitlementCheck(requiredMode: .readOrWrite, result: result) { [weak self] in
+            guard let self else { return }
 
-        let dialog: NSOpenPanel = NSOpenPanel()
-        let args = (call.arguments as? [String: Any]) ?? [:]
+            let dialog: NSOpenPanel = NSOpenPanel()
+            let args = (call.arguments as? [String: Any]) ?? [:]
 
-        if let initialDirectory = args["initialDirectory"] as? String,
-           !initialDirectory.isEmpty {
-            dialog.directoryURL = URL(fileURLWithPath: initialDirectory)
-        }
-        if let title = args["dialogTitle"] as? String {
-            dialog.title = title
-            dialog.message = title
-        }
-        dialog.showsHiddenFiles = false
-        dialog.allowsMultipleSelection = true
-        dialog.canChooseDirectories = true
-        dialog.canChooseFiles = true
-        let extensions = args["allowedExtensions"] as? [String] ?? []
-        applyExtensions(dialog, extensions, method: call.method)
-
-        guard let appWindow: NSWindow = getFlutterWindow() else {
-            result(nil)
-            return
-        }
-
-        dialog.beginSheetModal(for: appWindow) { response in
-            if response != .OK {
-                result(nil)
-                return
+            if let initialDirectory = args["initialDirectory"] as? String,
+               !initialDirectory.isEmpty {
+                dialog.directoryURL = URL(fileURLWithPath: initialDirectory)
+            } else if let fallbackDirectory = self.defaultDirectoryURL() {
+                dialog.directoryURL = fallbackDirectory
             }
+            if let title = args["dialogTitle"] as? String {
+                dialog.title = title
+                dialog.message = title
+            }
+            dialog.showsHiddenFiles = false
+            dialog.allowsMultipleSelection = true
+            dialog.canChooseDirectories = true
+            dialog.canChooseFiles = true
+            // Bundle-like directories (e.g. .app, .fcpbundle) should be selectable
+            // as files, matching how Finder and other native apps present them.
+            dialog.treatsFilePackagesAsDirectories = false
+            let extensions = args["allowedExtensions"] as? [String] ?? []
+            self.applyExtensions(dialog, extensions, method: call.method)
 
-            let pathResult = dialog.urls
+            self.present(dialog, viewId: (args["viewId"] as? NSNumber)?.int64Value, result: result) { response in
+                if response != .OK {
+                    result(nil)
+                    return
+                }
 
-            if pathResult.isEmpty {
-                result(nil)
-            } else {
-                let paths = pathResult.map { $0.path }
-                result(paths)
+                let pathResult = dialog.urls
+
+                if pathResult.isEmpty {
+                    result(nil)
+                } else {
+                    let paths = pathResult.map { $0.path }
+                    result(paths)
+                }
             }
         }
     }
@@ -171,47 +196,44 @@ final class MacOSFilePickerHandler: NSObject, FlutterStreamHandler {
         _ call: FlutterMethodCall,
         result: @escaping FlutterResult
     ) {
-        if let entitlementError = checkEntitlement(requiredMode: .readOrWrite) {
-            result(entitlementError)
-            return
-        }
+        withEntitlementCheck(requiredMode: .readOrWrite, result: result) { [weak self] in
+            guard let self else { return }
 
-        let dialog = NSOpenPanel()
-        let args = (call.arguments as? [String: Any]) ?? [:]
+            let dialog = NSOpenPanel()
+            let args = (call.arguments as? [String: Any]) ?? [:]
 
-        if let initialDirectory = args["initialDirectory"] as? String,
-           !initialDirectory.isEmpty {
-            dialog.directoryURL = URL(fileURLWithPath: initialDirectory)
-        }
-        if let title = args["dialogTitle"] as? String {
-            dialog.title = title
-            if #available(macOS 10.10, *) {
-                dialog.titleVisibility = .visible
-                dialog.titlebarAppearsTransparent = false
+            if let initialDirectory = args["initialDirectory"] as? String,
+               !initialDirectory.isEmpty {
+                dialog.directoryURL = URL(fileURLWithPath: initialDirectory)
+            } else if let fallbackDirectory = self.defaultDirectoryURL() {
+                dialog.directoryURL = fallbackDirectory
             }
-            dialog.message = title
-        }
-        dialog.showsHiddenFiles = false
-        dialog.allowsMultipleSelection = false
-        dialog.canChooseDirectories = true
-        dialog.canChooseFiles = false
+            if let title = args["dialogTitle"] as? String {
+                dialog.title = title
+                if #available(macOS 10.10, *) {
+                    dialog.titleVisibility = .visible
+                    dialog.titlebarAppearsTransparent = false
+                }
+                dialog.message = title
+            }
+            dialog.showsHiddenFiles = false
+            dialog.allowsMultipleSelection = false
+            dialog.canChooseDirectories = true
+            dialog.canChooseFiles = false
 
-        guard let appWindow = getFlutterWindow() else {
-            result(nil)
-            return
-        }
-        dialog.beginSheetModal(for: appWindow) { response in
-            if response != .OK {
+            self.present(dialog, viewId: (args["viewId"] as? NSNumber)?.int64Value, result: result) { response in
+                if response != .OK {
+                    result(nil)
+                    return
+                }
+
+                if let url = dialog.url {
+                    result(url.path)
+                    return
+                }
+
                 result(nil)
-                return
             }
-
-            if let url = dialog.url {
-                result(url.path)
-                return
-            }
-
-            result(nil)
         }
     }
 
@@ -219,44 +241,52 @@ final class MacOSFilePickerHandler: NSObject, FlutterStreamHandler {
         _ call: FlutterMethodCall,
         result: @escaping FlutterResult
     ) {
-        if let entitlementError = checkEntitlement(requiredMode: .requireWrite) {
-            result(entitlementError)
-            return
-        }
+        withEntitlementCheck(requiredMode: .requireWrite, result: result) { [weak self] in
+            guard let self else { return }
 
-        let dialog = NSSavePanel()
-        let args = (call.arguments as? [String: Any]) ?? [:]
+            let dialog = NSSavePanel()
+            let args = (call.arguments as? [String: Any]) ?? [:]
 
-        dialog.title = args["dialogTitle"] as? String ?? ""
-        dialog.showsTagField = false
-        dialog.showsHiddenFiles = false
-        dialog.canCreateDirectories = true
-        dialog.nameFieldStringValue = args["fileName"] as? String ?? ""
+            dialog.title = args["dialogTitle"] as? String ?? ""
+            dialog.showsTagField = false
+            dialog.showsHiddenFiles = false
+            dialog.canCreateDirectories = true
+            dialog.isExtensionHidden = true
+            dialog.nameFieldStringValue = args["fileName"] as? String ?? ""
+            if let acceptLabel = args["acceptLabel"] as? String, !acceptLabel.isEmpty {
+                dialog.prompt = acceptLabel
+            }
 
-        if let initialDirectory = args["initialDirectory"] as? String,
-           !initialDirectory.isEmpty {
-            dialog.directoryURL = URL(fileURLWithPath: initialDirectory)
-        }
+            if let initialDirectory = args["initialDirectory"] as? String,
+               !initialDirectory.isEmpty {
+                dialog.directoryURL = URL(fileURLWithPath: initialDirectory)
+            } else if let fallbackDirectory = self.defaultDirectoryURL() {
+                dialog.directoryURL = fallbackDirectory
+            }
 
-        let extensions = args["allowedExtensions"] as? [String] ?? []
-        applyExtensions(dialog, extensions, method: call.method)
+            let extensions = args["allowedExtensions"] as? [String] ?? []
+            self.applyExtensions(dialog, extensions, method: call.method)
+            if extensions.isEmpty {
+                self.applyDefaultExtension(dialog, fileName: args["fileName"] as? String ?? "")
+            }
+            // With enforceExtension off, the panel keeps the extension the user typed.
+            if !extensions.isEmpty, args["enforceExtension"] as? Bool == false {
+                dialog.allowsOtherFileTypes = true
+            }
 
-        guard let appWindow = getFlutterWindow() else {
-            result(nil)
-            return
-        }
-        dialog.beginSheetModal(for: appWindow) { response in
-            if response != .OK {
+            self.present(dialog, viewId: (args["viewId"] as? NSNumber)?.int64Value, result: result) { response in
+                if response != .OK {
+                    result(nil)
+                    return
+                }
+
+                if let url = dialog.url {
+                    result(url.path)
+                    return
+                }
+
                 result(nil)
-                return
             }
-
-            if let url = dialog.url {
-                result(url.path)
-                return
-            }
-
-            result(nil)
         }
     }
 
@@ -305,6 +335,17 @@ final class MacOSFilePickerHandler: NSObject, FlutterStreamHandler {
         return nil
     }
 
+    private func isSandboxed() -> Bool {
+        guard let task = SecTaskCreateFromSelf(nil) else {
+            return false
+        }
+        return (SecTaskCopyValueForEntitlement(task, .securityAppSandbox, nil) as? Bool) == true
+    }
+
+    private func defaultDirectoryURL() -> URL? {
+        isSandboxed() ? FileManager.default.homeDirectoryForCurrentUser : nil
+    }
+
     private func applyExtensions(_ dialog: NSSavePanel, _ extensions: [String], method: String = "") {
         if #available(macOS 11.0, *) {
             var contentTypes: [UTType] = []
@@ -349,8 +390,77 @@ final class MacOSFilePickerHandler: NSObject, FlutterStreamHandler {
         }
     }
 
+    /// Without `allowedExtensions`, `applyExtensions` has nothing to enforce and
+    /// `NSSavePanel` won't append or require any extension. Fall back to the
+    /// extension of the suggested file name, so a name like "Report.txt" still
+    /// enforces ".txt" even though no explicit extension list reached this call.
+    ///
+    /// Extensions the system does not know produce a dynamic `UTType` that
+    /// stores its extension lowercased, so `NSSavePanel` would not recognize
+    /// "j.nme2mbAllpreset" as matching it and would append ".nme2mballpreset".
+    /// Those are left unenforced, so the suggested name is kept as is.
+    private func applyDefaultExtension(_ dialog: NSSavePanel, fileName: String) {
+        let ext = (fileName as NSString).pathExtension
+        guard !ext.isEmpty else { return }
+
+        if #available(macOS 11.0, *) {
+            if let type = UTType(filenameExtension: ext), !type.isDynamic {
+                dialog.allowedContentTypes = [type]
+            }
+        } else {
+            dialog.allowedFileTypes = [ext]
+        }
+    }
+
+    /// The window the panel attaches to as a sheet. In a multi-window app this is the
+    /// key window, which may not host `registrar.view`. A hidden window is never used,
+    /// because a sheet on it would be invisible.
     private func getFlutterWindow() -> NSWindow? {
-        registrar.view?.window
+        if let keyWindow = NSApp.keyWindow, keyWindow.isVisible {
+            return keyWindow
+        }
+        if let window = registrar.view?.window, window.isVisible {
+            return window
+        }
+        return nil
+    }
+
+    /// The visible window of this engine that hosts the Flutter view `viewId`. The
+    /// engine is matched by its messenger, since `registrar.view` is nil once view 0 closes.
+    private func window(forViewId viewId: Int64) -> NSWindow? {
+        return NSApp.windows.first { window in
+            guard window.isVisible,
+                let controller = window.contentViewController as? FlutterViewController
+            else { return false }
+            return controller.engine.binaryMessenger === registrar.messenger
+                && controller.viewIdentifier == viewId
+        }
+    }
+
+    /// Shows the panel as a sheet on the Flutter window, or app-modal when there is no
+    /// visible window to attach it to. A requested view without a visible window fails
+    /// with `window_not_found`, so the app can tell it apart from a cancel.
+    private func present(
+        _ panel: NSSavePanel,
+        viewId: Int64?,
+        result: @escaping FlutterResult,
+        completionHandler: @escaping (NSApplication.ModalResponse) -> Void
+    ) {
+        if let viewId = viewId {
+            guard let window = window(forViewId: viewId) else {
+                result(FlutterError(
+                    code: "window_not_found",
+                    message: "No visible window hosts Flutter view \(viewId)",
+                    details: nil
+                ))
+                return
+            }
+            panel.beginSheetModal(for: window, completionHandler: completionHandler)
+        } else if let window = getFlutterWindow() {
+            panel.beginSheetModal(for: window, completionHandler: completionHandler)
+        } else {
+            completionHandler(panel.runModal())
+        }
     }
 }
 #endif

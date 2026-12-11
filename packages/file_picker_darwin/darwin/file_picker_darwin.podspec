@@ -9,13 +9,13 @@ Pod::Spec.new do |s|
   s.description      = <<-DESC
 iOS and macOS implementation of file_picker plugin
                        DESC
-  s.homepage         = 'https://github.com/miguelpruivo/flutter_file_picker'
+  s.homepage         = 'https://github.com/vicajilau/flutter_file_picker'
   s.license          = { :type => 'MIT', :file => '../LICENSE' }
   s.author           = 'Miguel Ruivo, Dominik Roszkowski'
   s.source           = { :path => '.' }
-  s.source_files     = 'file_picker_darwin/Sources/file_picker_darwin/**/*'
+  s.source_files     = 'file_picker_darwin/Sources/file_picker_darwin/**/*.swift'
   s.resource_bundles = {
-    'file_picker_darwin_privacy' => ['file_picker_darwin/Resources/PrivacyInfo.xcprivacy']
+    'file_picker_darwin_privacy' => ['file_picker_darwin/Sources/file_picker_darwin/PrivacyInfo.xcprivacy']
   }
 
   s.ios.dependency 'Flutter'
