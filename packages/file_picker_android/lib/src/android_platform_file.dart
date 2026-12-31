@@ -47,14 +47,12 @@ base class AndroidPlatformFile extends PlatformFile {
       safHandle = AndroidSAFHandle.fromMap(safMap);
     }
 
-    final Uint8List? bytes = data['bytes'] as Uint8List?;
-
     return AndroidPlatformFile(
       name: name,
       uri: uri,
       safHandle: safHandle,
-      xFile: path.isNotEmpty ? XFile(path, name: name, bytes: bytes) : null,
-      bytesLength: bytes?.lengthInBytes ?? (data['size'] as int?),
+      xFile: path.isNotEmpty ? XFile(path, name: name) : null,
+      bytesLength: data['size'] as int?,
     );
   }
 
@@ -80,14 +78,20 @@ base class AndroidPlatformFile extends PlatformFile {
     return XFile(uri.toString(), name: name);
   }
 
+  /// The size Android already reported for this file when it was picked.
   @override
-  Future<int> length() async {
+  int? lengthSync() {
+    return _bytesLength;
+  }
+
+  @override
+  Future<int?> length() async {
     final len = _bytesLength;
-    if (len != null && len > 0) return len;
+    if (len != null) return len;
     try {
       return await xFile.length();
     } catch (_) {
-      return 0;
+      return null;
     }
   }
 

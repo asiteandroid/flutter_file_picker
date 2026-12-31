@@ -56,17 +56,23 @@ base class WebPlatformFile extends PlatformFile {
     return XFile(uri.toString(), name: name, bytes: _bytes);
   }
 
+  /// The browser's `File.size`, or the loaded bytes' length.
+  @override
+  int? lengthSync() {
+    return _bytesLength ?? _bytes?.length;
+  }
+
   /// Asynchronously calculates and returns the size of the file in bytes.
   @override
-  Future<int> length() async {
+  Future<int?> length() async {
     final len = _bytesLength;
-    if (len != null && len > 0) return len;
+    if (len != null) return len;
     final bytes = _bytes;
     if (bytes != null) return bytes.length;
     try {
       return await xFile.length();
     } catch (_) {
-      return 0;
+      return null;
     }
   }
 
@@ -86,7 +92,13 @@ base class WebPlatformFile extends PlatformFile {
     return xFile.readAsBytes();
   }
 
+  /// The size of the chunks emitted by [readAsByteStream].
+  static const int streamChunkSize = webStreamChunkSize;
+
   /// Asynchronously opens a stream to read the file content in chunks.
+  ///
+  /// Every chunk is [streamChunkSize] bytes long except the last one, which
+  /// may be shorter, so consumers can rely on evenly sized buffers.
   @override
   Stream<Uint8List> readAsByteStream() async* {
     final readStream = _readStream;

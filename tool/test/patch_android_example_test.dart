@@ -6,8 +6,8 @@ import '../patch_android_example.dart';
 const settingsSource = '''
 plugins {
     id("dev.flutter.flutter-plugin-loader") version "1.0.0"
-    id("com.android.application") version "9.2.1" apply false
-    id("org.jetbrains.kotlin.android") version "2.3.21" apply false
+    id("com.android.application") version "9.3.1" apply false
+    id("org.jetbrains.kotlin.android") version "2.4.20" apply false
 }
 include(":app")
 ''';
@@ -61,7 +61,7 @@ void main() {
       expect(
         () => patchSettingsGradle(
           'plugins {\n    id("org.jetbrains.kotlin.android") '
-          'version "2.3.21" apply false\n}\n',
+          'version "2.4.20" apply false\n}\n',
           agpVersion: '8.9.1',
           kotlinVersion: '2.2.20',
         ),
@@ -73,7 +73,7 @@ void main() {
       expect(
         () => patchSettingsGradle(
           'plugins {\n    id("com.android.application") '
-          'version "9.2.1" apply false\n}\n',
+          'version "9.3.1" apply false\n}\n',
           agpVersion: '8.9.1',
           kotlinVersion: '2.2.20',
         ),
@@ -223,6 +223,51 @@ void main() {
         builtInKotlin: 'false',
       );
       final twice = patchGradleProperties(once, builtInKotlin: 'false');
+
+      expect(twice, once);
+    });
+
+    test('leaves the newDsl flag untouched when it is not given', () {
+      final result = patchGradleProperties(
+        gradlePropertiesSource,
+        builtInKotlin: 'true',
+      );
+
+      expect(result, contains('android.newDsl=false'));
+    });
+
+    test('replaces an existing newDsl flag', () {
+      final result = patchGradleProperties(
+        gradlePropertiesSource,
+        builtInKotlin: 'true',
+        newDsl: 'true',
+      );
+
+      expect(result, contains('android.newDsl=true'));
+      expect(result, isNot(contains('android.newDsl=false')));
+    });
+
+    test('removes the newDsl flag when the value is empty', () {
+      final result = patchGradleProperties(
+        gradlePropertiesSource,
+        builtInKotlin: 'true',
+        newDsl: '',
+      );
+
+      expect(result, isNot(contains('android.newDsl')));
+    });
+
+    test('is idempotent with a newDsl flag', () {
+      final once = patchGradleProperties(
+        gradlePropertiesSource,
+        builtInKotlin: 'true',
+        newDsl: 'true',
+      );
+      final twice = patchGradleProperties(
+        once,
+        builtInKotlin: 'true',
+        newDsl: 'true',
+      );
 
       expect(twice, once);
     });
