@@ -1,3 +1,12 @@
+## 2.4.2
+
+- Fixed `onFileLoading` and `onFileSaving` reporting `FilePickerStatus.done` twice for every pick and save since 2.1.5. [#2397](https://github.com/vicajilau/flutter_file_picker/issues/2397)
+
+## 2.4.1
+
+- Fixed saving over an existing file leaving the end of its old content behind when the new content is shorter. [#2387](https://github.com/vicajilau/flutter_file_picker/issues/2387)
+- Fixed a failed `saveFileFromStream()` deleting the file the user chose to replace. Replacing a file now needs extra free space for a temporary copy. [#2387](https://github.com/vicajilau/flutter_file_picker/issues/2387)
+
 ## 2.4.0
 
 - Updated to `file_picker_platform_interface` 4.5.0. [#2373](https://github.com/vicajilau/flutter_file_picker/issues/2373)

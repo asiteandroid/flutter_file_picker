@@ -1,3 +1,15 @@
+## 13.6.3
+
+- Requires `android_file_picker` 2.4.1, which fixes saving over an existing file leaving old content behind or deleting it. [#2387](https://github.com/vicajilau/flutter_file_picker/issues/2387)
+
+## 13.6.2
+
+- Requires `file_picker_web` 4.4.0, which fixes a picked file being lost on the web when the browser delivered it late. [#2359](https://github.com/vicajilau/flutter_file_picker/issues/2359)
+
+## 13.6.1
+
+- Requires `file_picker_darwin` 2.7.0, and with it Flutter 3.41 and Dart 3.11. 2.5.0 to 2.6.0 do not compile against `file_picker_platform_interface` 4.5.0, so an app locked to one of them stopped building when it upgraded `file_picker` alone. On an older Flutter, pub keeps resolving 13.6.0 with `file_picker_darwin` 2.4.4. [#2381](https://github.com/vicajilau/flutter_file_picker/issues/2381)
+
 ## 13.6.0
 
 - Added `darwinOptions` to `saveFile()` and `saveFileFromStream()`, so `DarwinOptions.acceptLabel` also sets the confirm button text of the macOS save panel. [#2373](https://github.com/vicajilau/flutter_file_picker/issues/2373)
